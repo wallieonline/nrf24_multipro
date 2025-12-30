@@ -34,34 +34,32 @@
 // ############ Wiring ################
 #define PPM_pin   2  // PPM in
 //SPI Comm.pins with nRF24L01
-#define MOSI_pin  3  // MOSI - D3
-#define SCK_pin   4  // SCK  - D4
-#define CE_pin    5  // CE   - D5
-#define MISO_pin  A0 // MISO - A0
-#define CS_pin    A1 // CS   - A1
-
-#define ledPin    13 // LED  - D13
+#define MOSI_pin  11  // MOSI - D11
+#define SCK_pin   13  // SCK  - D13
+#define CS_pin    9   // CS   - D9  - originaly D10
+#define CE_pin    10  // CE   - D10 - originaly D9
+#define MISO_pin  12  // MISO - D12
+#define VRX_IN_PIN A1 //
+#define VRY_IN_PIN A2 //
+#define ledPin    8   // LED  - D8
 
 // SPI outputs
-#define MOSI_on PORTD |= _BV(3)  // PD3
-#define MOSI_off PORTD &= ~_BV(3)// PD3
-#define SCK_on PORTD |= _BV(4)   // PD4
-#define SCK_off PORTD &= ~_BV(4) // PD4
-#define CE_on PORTD |= _BV(5)    // PD5
-#define CE_off PORTD &= ~_BV(5)  // PD5
-#define CS_on PORTC |= _BV(1)    // PC1
-#define CS_off PORTC &= ~_BV(1)  // PC1
+#define MOSI_on PORTB |= _BV(3)  // PB3
+#define MOSI_off PORTB &= ~_BV(3)// PB3
+#define SCK_on PORTB |= _BV(5)   // PB5
+#define SCK_off PORTB &= ~_BV(5) // PB5
+#define CS_on PORTB |= _BV(1)    // PB1 - originaly PB2
+#define CS_off PORTB &= ~_BV(1)  // PB1 - originaly PB2
+#define CE_on PORTB |= _BV(2)    // PB2 - originaly PB1
+#define CE_off PORTB &= ~_BV(2)  // PB2 - originaly PB1
 // SPI input
-#define  MISO_on (PINC & _BV(0)) // PC0
+#define  MISO_on (PINB & _BV(4)) // PB4
 
 #define RF_POWER TX_POWER_80mW 
 
-// tune ppm input for "special" transmitters
-// #define SPEKTRUM // TAER, 1100-1900, AIL & RUD reversed
-
-// PPM stream settings
+//Assign CPPM and STICK channel order
 #define CHANNELS 12 // number of channels in ppm stream, 12 ideally
-enum chan_order{
+enum chan_order {
     THROTTLE,
     AILERON,
     ELEVATOR,
@@ -76,14 +74,32 @@ enum chan_order{
     AUX8,  // (CH12) Reset / Rebind
 };
 
-#define PPM_MIN 1000
-#define PPM_SAFE_THROTTLE 1050 
-#define PPM_MID 1500
-#define PPM_MAX 2000
+uint8_t transmitterID[4];
+uint8_t current_protocol;
+uint8_t packet[32];
+static bool reset=true;
+static volatile bool gGotCppm = false;
+//volatile boolean gGotCppm; //Used in ISR
+volatile uint16_t gCppm[12]; //Used in ISR
+//volatile static int gCppm[8]; //Used in ISR
+static uint16_t ppm[12];
+int gStick[8];
+boolean gGotStick;
+
+//Assign failsafe values and input settings
+#define PPM_MIN 1000 //Same as RC_MIN
+#define PPM_MID 1500 //Same as RC_NEUTRAL
+#define PPM_MAX 2000 //Same as RC_MAX
 #define PPM_MIN_COMMAND 1300
 #define PPM_MAX_COMMAND 1700
 #define GET_FLAG(ch, mask) (ppm[ch] > PPM_MAX_COMMAND ? mask : 0)
 #define GET_FLAG_INV(ch, mask) (ppm[ch] < PPM_MIN_COMMAND ? mask : 0)
+
+//Assign stick or cppm mode
+#define MODE_FAILS 0
+#define MODE_STICK 1 //Mode for two-axis analog stick on ESP32 ADC inputs
+#define MODE_CPPM 2 //Mode for CPPM on PPM_pin input
+uint8_t gMode = MODE_FAILS;
 
 // supported protocols
 enum {
@@ -123,14 +139,16 @@ struct {
     uint32_t lastUpdate;
 } telemetry_data;
 
-uint8_t transmitterID[4];
-uint8_t current_protocol;
-static volatile bool ppm_ok = false;
-uint8_t packet[32];
-static bool reset=true;
-volatile uint16_t Servo_data[12];
-static uint16_t ppm[12] = {PPM_MIN,PPM_MIN,PPM_MIN,PPM_MIN,PPM_MID,PPM_MID,
-                           PPM_MID,PPM_MID,PPM_MID,PPM_MID,PPM_MID,PPM_MID,};
+float myProcessInput(int input, int inputmin, int inputmax, int expo)
+{
+  float inputexpo = map(input, inputmin, inputmax, -1000, 1000);
+  inputexpo = inputexpo / 1000;
+  //https://www.rcgroups.com/forums/showthread.php?375044-what-is-the-formula-for-the-expo-function/page2
+  float outputexpo = -(((1.0 - ((100.0 - expo) / 100.0)) * pow(inputexpo, 3.0)) + (inputexpo * ((100.0 - expo) / 100.0)));
+  outputexpo = outputexpo * 1000;
+  int output = map(outputexpo, -1000, 1000, 1000, 2000);
+  return output;
+}
 
 void setup()
 {
@@ -143,30 +161,42 @@ void setup()
     pinMode(CS_pin, OUTPUT);
     pinMode(CE_pin, OUTPUT);
     pinMode(MISO_pin, INPUT);
+    //pinMode(VRX2_IN_PIN, INPUT);
+    //pinMode(VRY2_IN_PIN, INPUT);
     frskyInit();
-    
-    // PPM ISR setup
+    if (analogRead(VRX_IN_PIN) == 0 && analogRead(VRY_IN_PIN) == 0) {
+    gGotStick = false;
+  } else {
+    gGotStick = true;
+  }
+
+    // Init PPM ISR setup
     attachInterrupt(digitalPinToInterrupt(PPM_pin), ISR_ppm, CHANGE);
     TCCR1A = 0;  //reset timer1
     TCCR1B = 0;
     TCCR1B |= (1 << CS11);  //set timer1 to increment every 1 us @ 8MHz, 0.5 us @16MHz
 
-    set_txid(false);
+    set_txid(true); //Changed from false to true
 }
 
 void loop()
 {
+    static uint32_t current_millis;
+    static uint32_t last_cppm_millis = 0;
+    static uint32_t last_stick_millis = 0;
+    //delay(20); //Less load on MCU better for ISR?
     uint32_t timeout=0;
-    // reset / rebind
-    if(reset || ppm[AUX8] > PPM_MAX_COMMAND) {
+
+    if(reset) {
         reset = false;
-        selectProtocol();
+        current_protocol = PROTO_BAYANG;
         NRF24L01_Reset();
         NRF24L01_Initialize();
         init_protocol();
     }
+
     telemetry_data.updated = 0;
-    // process protocol
+
     switch(current_protocol) {
         case PROTO_CG023:
         case PROTO_YD829:
@@ -210,8 +240,83 @@ void loop()
             timeout = process_FQ777124();
             break;
     }
-    // updates ppm values out of ISR
-    update_ppm();
+
+    current_millis = millis();
+    if (gGotCppm) {
+        gMode = MODE_CPPM;
+        gGotCppm = false;
+        last_cppm_millis = current_millis;
+        ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+            if (gCppm[AILERON]) ppm[AILERON] = gCppm[AILERON];
+            if (gCppm[ELEVATOR]) ppm[ELEVATOR] = gCppm[ELEVATOR];
+            if (gCppm[THROTTLE]) ppm[THROTTLE] = gCppm[THROTTLE];
+            if (gCppm[RUDDER]) ppm[RUDDER] = gCppm[RUDDER];
+            if (gCppm[AUX1]) ppm[AUX1] = gCppm[AUX1];
+            if (gCppm[AUX2]) ppm[AUX2] = gCppm[AUX2];
+            if (gCppm[AUX3]) ppm[AUX3] = gCppm[AUX3];
+            if (gCppm[AUX4]) ppm[AUX4] = gCppm[AUX4];
+            if (gCppm[AUX5]) ppm[AUX5] = gCppm[AUX5];
+            if (gCppm[AUX6]) ppm[AUX6] = gCppm[AUX6];
+            if (gCppm[AUX7]) ppm[AUX7] = gCppm[AUX7];
+            if (gCppm[AUX8]) ppm[AUX8] = gCppm[AUX8];
+        }
+        //Serial.print("MODE_CPPM"); Serial.print("  ");
+        //Serial.print(gCppm[0]); Serial.print("  ");
+        //Serial.print(gCppm[1]); Serial.print("  ");
+        //Serial.print(gCppm[2]); Serial.print("  ");
+        //Serial.print(gCppm[3]); Serial.println();
+    } else if (current_millis >= last_cppm_millis + 200 && gGotStick == true) { //Switch back to STICK_MODE if GotCppm is false and GotStick is true
+        gMode = MODE_STICK;
+    } else if (current_millis >= last_cppm_millis + 200 && gGotStick == false) { //Switch back to FAILS_MODE if GotCppm is false and GotStick is false
+        gMode = MODE_FAILS;
+    }
+  
+    if (gMode == MODE_STICK && current_millis >= last_stick_millis + 20) {
+        last_stick_millis = current_millis;
+        gStick[AILERON] = myProcessInput(analogRead(VRX_IN_PIN), 0, 1023, 50);
+        gStick[ELEVATOR] = myProcessInput(analogRead(VRY_IN_PIN), 0, 1023, 1);
+        //gStick[AILERON] = map(analogRead(VRX_IN_PIN), 0, 1023, 2000, 1000);
+        //gStick[ELEVATOR] = map(analogRead(VRY_IN_PIN), 0, 1023, 2000, 1000);
+        if (gStick[AILERON]) ppm[AILERON] = gStick[AILERON];
+        if (gStick[ELEVATOR]) ppm[ELEVATOR] = gStick[ELEVATOR];
+        if (gStick[THROTTLE]) ppm[THROTTLE] = gStick[THROTTLE];
+        if (gStick[RUDDER]) ppm[RUDDER] = gStick[RUDDER];
+        if (gStick[AUX1]) ppm[AUX1] = gStick[AUX1];
+        if (gStick[AUX2]) ppm[AUX2] = gStick[AUX2];
+        if (gStick[AUX3]) ppm[AUX3] = gStick[AUX3];
+        if (gStick[AUX4]) ppm[AUX4] = gStick[AUX4];
+        if (gStick[AUX5]) ppm[AUX5] = gStick[AUX5];
+        if (gStick[AUX6]) ppm[AUX6] = gStick[AUX6];
+        if (gStick[AUX7]) ppm[AUX7] = gStick[AUX7];
+        if (gStick[AUX8]) ppm[AUX8] = gStick[AUX8];
+        //Serial.print("MODE_STICK"); Serial.print("  ");
+        //Serial.print(analogRead(VRX_IN_PIN)); Serial.print("  ");
+        //Serial.print(analogRead(VRY_IN_PIN)); Serial.print("  ");
+        //Serial.print(gStick[AILERON]); Serial.print("  ");
+        //Serial.print(gStick[ELEVATOR]); Serial.print("  ");
+        //Serial.print(gStick[THROTTLE]); Serial.print("  ");
+        //Serial.print(gStick[RUDDER]); Serial.println();
+    }
+    
+    if (gMode == MODE_FAILS) {
+        ppm[AILERON] = PPM_MID;
+        ppm[ELEVATOR] = PPM_MID;
+        ppm[THROTTLE] = PPM_MIN;
+        ppm[RUDDER] = PPM_MID;
+        ppm[AUX1] = PPM_MID;
+        ppm[AUX2] = PPM_MID;
+        ppm[AUX3] = PPM_MID;
+        ppm[AUX4] = PPM_MID;
+        ppm[AUX5] = PPM_MID;
+        ppm[AUX6] = PPM_MID;
+        ppm[AUX7] = PPM_MID;
+        ppm[AUX8] = PPM_MID;
+        Serial.print("MODE_FAILS"); Serial.print("  ");
+        Serial.print(PPM_MID); Serial.print("  ");
+        Serial.print(PPM_MID); Serial.print("  ");
+        Serial.print(PPM_MIN); Serial.print("  ");
+        Serial.print(PPM_MID); Serial.println();
+    }
     
     while(micros() < timeout) {
         if(telemetry_data.updated) {
@@ -231,103 +336,6 @@ void set_txid(bool renew)
             transmitterID[i] = random() & 0xFF;
             EEPROM.update(ee_TXID0+i, transmitterID[i]); 
         }            
-    }
-}
-
-void selectProtocol()
-{
-    // wait for multiple complete ppm frames
-    ppm_ok = false;
-    uint8_t count = 10;
-    while(count) {
-        while(!ppm_ok) {} // wait
-        update_ppm();
-        if(ppm[AUX8] < PPM_MAX_COMMAND) // reset chan released
-            count--;
-        ppm_ok = false;
-    }
-    
-    // startup stick commands (protocol selection / renew transmitter ID)
-    
-    if(ppm[RUDDER] < PPM_MIN_COMMAND && ppm[AILERON] < PPM_MIN_COMMAND) // rudder left + aileron left
-        current_protocol = PROTO_BAYANG_SILVERWARE; // Bayang protocol for Silverware with frsky telemetry
-        
-    else if(ppm[RUDDER] < PPM_MIN_COMMAND)   // Rudder left
-        set_txid(true);                      // Renew Transmitter ID
-    
-    // Rudder right + Aileron right + Elevator down
-    else if(ppm[RUDDER] > PPM_MAX_COMMAND && ppm[AILERON] > PPM_MAX_COMMAND && ppm[ELEVATOR] < PPM_MIN_COMMAND)
-        current_protocol = PROTO_E010; // EAchine E010, NiHui NH-010, JJRC H36 mini
-    
-    // Rudder right + Aileron right + Elevator up
-    else if(ppm[RUDDER] > PPM_MAX_COMMAND && ppm[AILERON] > PPM_MAX_COMMAND && ppm[ELEVATOR] > PPM_MAX_COMMAND)
-        current_protocol = PROTO_FQ777124; // FQ-777-124
-
-    // Rudder right + Aileron left + Elevator up
-    else if(ppm[RUDDER] > PPM_MAX_COMMAND && ppm[AILERON] < PPM_MIN_COMMAND && ppm[ELEVATOR] > PPM_MAX_COMMAND)
-        current_protocol = PROTO_YD717; // Cheerson CX-10 red (older version)/CX11/CX205/CX30, JXD389/390/391/393, SH6057/6043/6044/6046/6047, FY326Q7, WLToys v252 Pro/v343, XinXun X28/X30/X33/X39/X40
-    
-    // Rudder right + Aileron left + Elevator down
-    else if(ppm[RUDDER] > PPM_MAX_COMMAND && ppm[AILERON] < PPM_MIN_COMMAND && ppm[ELEVATOR] < PPM_MIN_COMMAND)
-        current_protocol = PROTO_KN; // KN (WLToys variant) V930/931/939/966/977/988
-    
-    // Rudder right + Elevator down
-    else if(ppm[RUDDER] > PPM_MAX_COMMAND && ppm[ELEVATOR] < PPM_MIN_COMMAND)
-        current_protocol = PROTO_HISKY; // HiSky RXs, HFP80, HCP80/100, FBL70/80/90/100, FF120, HMX120, WLToys v933/944/955 ...
-    
-    // Rudder right + Elevator up
-    else if(ppm[RUDDER] > PPM_MAX_COMMAND && ppm[ELEVATOR] > PPM_MAX_COMMAND)
-        current_protocol = PROTO_SYMAXOLD; // Syma X5C, X2 ...
-    
-    // Rudder right + Aileron right
-    else if(ppm[RUDDER] > PPM_MAX_COMMAND && ppm[AILERON] > PPM_MAX_COMMAND)
-        current_protocol = PROTO_MJX; // MJX X600, other sub protocols can be set in code
-    
-    // Rudder right + Aileron left
-    else if(ppm[RUDDER] > PPM_MAX_COMMAND && ppm[AILERON] < PPM_MIN_COMMAND)
-        current_protocol = PROTO_H8_3D; // H8 mini 3D, H20 ...
-    
-    // Elevator down + Aileron right
-    else if(ppm[ELEVATOR] < PPM_MIN_COMMAND && ppm[AILERON] > PPM_MAX_COMMAND)
-        current_protocol = PROTO_YD829; // YD-829, YD-829C, YD-822 ...
-    
-    // Elevator down + Aileron left
-    else if(ppm[ELEVATOR] < PPM_MIN_COMMAND && ppm[AILERON] < PPM_MIN_COMMAND)
-        current_protocol = PROTO_SYMAX5C1; // Syma X5C-1, X11, X11C, X12
-    
-    // Elevator up + Aileron right
-    else if(ppm[ELEVATOR] > PPM_MAX_COMMAND && ppm[AILERON] > PPM_MAX_COMMAND)
-        current_protocol = PROTO_BAYANG;    // EAchine H8(C) mini, BayangToys X6/X7/X9, JJRC JJ850 ...
-    
-    // Elevator up + Aileron left
-    else if(ppm[ELEVATOR] > PPM_MAX_COMMAND && ppm[AILERON] < PPM_MIN_COMMAND) 
-        current_protocol = PROTO_H7;        // EAchine H7, MT99xx
-    
-    // Elevator up  
-    else if(ppm[ELEVATOR] > PPM_MAX_COMMAND)
-        current_protocol = PROTO_V2X2;       // WLToys V202/252/272, JXD 385/388, JJRC H6C ...
-        
-    // Elevator down
-    else if(ppm[ELEVATOR] < PPM_MIN_COMMAND) 
-        current_protocol = PROTO_CG023;      // EAchine CG023/CG031/3D X4, (todo :ATTOP YD-836/YD-836C) ...
-    
-    // Aileron right
-    else if(ppm[AILERON] > PPM_MAX_COMMAND)  
-        current_protocol = PROTO_CX10_BLUE;  // Cheerson CX10(blue pcb, newer red pcb)/CX10-A/CX11/CX12 ... 
-    
-    // Aileron left
-    else if(ppm[AILERON] < PPM_MIN_COMMAND)  
-        current_protocol = PROTO_CX10_GREEN;  // Cheerson CX10(green pcb)... 
-    
-    // read last used protocol from eeprom
-    else 
-        current_protocol = constrain(EEPROM.read(ee_PROTOCOL_ID),0,PROTO_END-1);      
-    // update eeprom 
-    EEPROM.update(ee_PROTOCOL_ID, current_protocol);
-    // wait for safe throttle
-    while(ppm[THROTTLE] > PPM_SAFE_THROTTLE) {
-        delay(100);
-        update_ppm();
     }
 }
 
@@ -354,6 +362,7 @@ void init_protocol()
             break;
         case PROTO_BAYANG:
         case PROTO_BAYANG_SILVERWARE:
+            Serial.println("Init Bayang protocol");
             Bayang_init();
             Bayang_bind();
             break;
@@ -386,24 +395,6 @@ void init_protocol()
     }
 }
 
-// update ppm values out of ISR    
-void update_ppm()
-{
-    for(uint8_t ch=0; ch<CHANNELS; ch++) {
-        ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
-            ppm[ch] = Servo_data[ch];
-        }
-    }
-#ifdef SPEKTRUM
-    for(uint8_t ch=0; ch<CHANNELS; ch++) {
-        if(ch == AILERON || ch == RUDDER) {
-            ppm[ch] = 3000-ppm[ch];
-        }
-        ppm[ch] = constrain(map(ppm[ch],1120,1880,PPM_MIN,PPM_MAX),PPM_MIN,PPM_MAX);
-    }
-#endif
-}
-
 void ISR_ppm()
 {
     #if F_CPU == 16000000
@@ -418,7 +409,7 @@ void ISR_ppm()
     static byte chan;
     counterPPM = TCNT1;
     TCNT1 = 0;
-    ppm_ok=false;
+    gGotCppm=false;
     if(counterPPM < 510 << PPM_SCALE) {  //must be a pulse if less than 510us
         pulse = counterPPM;
     }
@@ -427,9 +418,9 @@ void ISR_ppm()
     }
     else{  //servo values between 510us and 2420us will end up here
         if(chan < CHANNELS) {
-            Servo_data[chan]= constrain((counterPPM + pulse) >> PPM_SCALE, PPM_MIN, PPM_MAX);
+            gCppm[chan]= constrain((counterPPM + pulse) >> PPM_SCALE, PPM_MIN, PPM_MAX);
             if(chan==3)
-                ppm_ok = true; // 4 first channels Ok
+                gGotCppm = true; // 4 first channels Ok
         }
         chan++;
     }
